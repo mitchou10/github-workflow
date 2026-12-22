@@ -1,0 +1,251 @@
+name: Bump Helm chart
+
+# Reusable workflow: writes the new application version in `appVersion`, bumps
+# the chart `version`, regenerates the chart README with helm-docs and commits
+# the result on the current branch. For a chart living next to the code.
+#
+# The chart keeps its own version line: it follows the SIZE of the appVersion
+# change, not its value.
+#   - appVersion major / minor / patch -> same bump on the chart
+#   - appVersion is a prerelease       -> the chart enters or continues a
+#     prerelease cycle (1.2.0 -> 1.3.0-rc -> 1.3.0-rc.1)
+#   - appVersion is stable again       -> the chart drops its suffix (1.3.0)
+#   - no APP_VERSION                   -> patch (chart-only release)
+#
+# Caller example: see examples/helm/release-caller.yml
+
+on:
+  workflow_call:
+    inputs:
+      CHART_PATH:
+        description: Directory holding Chart.yaml
+        type: string
+        required: false
+        default: helm
+      APP_VERSION:
+        description: New appVersion, for example the release-please version. Empty keeps the current one.
+        type: string
+        required: false
+        default: ""
+      UPGRADE_TYPE:
+        description: auto (from the appVersion change), major, minor, patch or prerelease
+        type: string
+        required: false
+        default: auto
+      PRERELEASE_IDENTIFIER:
+        description: Prerelease suffix of the chart version
+        type: string
+        required: false
+        default: rc
+      UPDATE_DOCS:
+        description: Regenerate the chart README with helm-docs
+        type: boolean
+        required: false
+        default: true
+      HELM_DOCS_VERSION:
+        description: helm-docs version
+        type: string
+        required: false
+        # renovate: datasource=github-releases depName=norwoodj/helm-docs
+        default: v1.14.2
+      RUNS_ON:
+        description: Runner labels as JSON array
+        type: string
+        required: false
+        default: '["ubuntu-24.04"]'
+    secrets:
+      APP_CLIENT_ID:
+        description: GitHub App client ID (with APP_PRIVATE_KEY). Preferred over GH_PAT.
+        required: false
+      APP_PRIVATE_KEY:
+        description: GitHub App private key (PEM)
+        required: false
+      GH_PAT:
+        description: Personal access token, alternative to the GitHub App
+        required: false
+    outputs:
+      chart-version:
+        description: New chart version
+        value: ${{ jobs.bump.outputs.chart-version }}
+      previous-chart-version:
+        description: Chart version before the bump
+        value: ${{ jobs.bump.outputs.previous-chart-version }}
+      commit-sha:
+        description: Commit holding the bump, to check out before packaging the chart
+        value: ${{ jobs.bump.outputs.commit-sha }}
+
+jobs:
+  bump:
+    name: Bump chart
+    runs-on: ${{ fromJSON(inputs.RUNS_ON) }}
+    permissions:
+      contents: write
+    outputs:
+      chart-version: ${{ steps.bump.outputs.chart-version }}
+      previous-chart-version: ${{ steps.bump.outputs.previous-chart-version }}
+      commit-sha: ${{ steps.push.outputs.commit-sha }}
+    env:
+      HAS_APP_AUTH: ${{ secrets.APP_CLIENT_ID != '' && secrets.APP_PRIVATE_KEY != '' }}
+      HAS_PARTIAL_APP_AUTH: ${{ (secrets.APP_CLIENT_ID != '') != (secrets.APP_PRIVATE_KEY != '') }}
+    steps:
+      - name: Validate inputs
+        env:
+          APP_VERSION: ${{ inputs.APP_VERSION }}
+          UPGRADE_TYPE: ${{ inputs.UPGRADE_TYPE }}
+          PRERELEASE_IDENTIFIER: ${{ inputs.PRERELEASE_IDENTIFIER }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_PARTIAL_APP_AUTH" = "true" ]; then
+            echo "::error::APP_CLIENT_ID and APP_PRIVATE_KEY must be supplied together."
+            exit 1
+          fi
+          case "$UPGRADE_TYPE" in
+            auto | major | minor | patch | prerelease) ;;
+            *)
+              echo "::error::UPGRADE_TYPE must be auto, major, minor, patch or prerelease."
+              exit 1
+              ;;
+          esac
+          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [ -n "$APP_VERSION" ] && [[ ! "$APP_VERSION" =~ $semver ]]; then
+            echo "::error::APP_VERSION '$APP_VERSION' is not a semantic version."
+            exit 1
+          fi
+          if [[ ! "$PRERELEASE_IDENTIFIER" =~ ^[0-9A-Za-z-]+$ ]]; then
+            echo "::error::PRERELEASE_IDENTIFIER may only hold letters, digits and '-'."
+            exit 1
+          fi
+
+      # Only needed when branch protection refuses pushes from GITHUB_TOKEN.
+      - name: Generate GitHub App token
+        id: app-token
+        if: ${{ env.HAS_APP_AUTH == 'true' }}
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      # The branch head, not the triggering commit: release jobs that ran
+      # before this one may have pushed to it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || secrets.GH_PAT || github.token }}
+
+      - name: Bump versions
+        id: bump
+        env:
+          CHART_PATH: ${{ inputs.CHART_PATH }}
+          APP_VERSION: ${{ inputs.APP_VERSION }}
+          UPGRADE_TYPE: ${{ inputs.UPGRADE_TYPE }}
+          PRERELEASE_IDENTIFIER: ${{ inputs.PRERELEASE_IDENTIFIER }}
+        run: |
+          set -euo pipefail
+
+          file="${CHART_PATH%/}/Chart.yaml"
+          if [ ! -f "$file" ]; then
+            echo "::error::No Chart.yaml in '$CHART_PATH'."
+            exit 1
+          fi
+
+          current=$(yq '.version' "$file")
+          if [[ ! "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
+            echo "::error::Chart version '$current' is not MAJOR.MINOR.PATCH[-PRERELEASE]."
+            exit 1
+          fi
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          pre=${BASH_REMATCH[5]}
+
+          # Size of the bump, and whether the chart is in a prerelease cycle.
+          level=patch
+          prerelease=false
+          case "$UPGRADE_TYPE" in
+            major | minor | patch) level=$UPGRADE_TYPE ;;
+            prerelease) prerelease=true ;;
+            auto)
+              if [ -n "$APP_VERSION" ]; then
+                old=$(yq '.appVersion // ""' "$file")
+                if [[ "$old" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+([-+].*)?$ ]]; then
+                  old_major=${BASH_REMATCH[1]} old_minor=${BASH_REMATCH[2]}
+                  IFS=. read -r new_major new_minor _ <<<"${APP_VERSION%%[-+]*}"
+                  if [ "$new_major" != "$old_major" ]; then
+                    level=major
+                  elif [ "$new_minor" != "$old_minor" ]; then
+                    level=minor
+                  fi
+                else
+                  echo "::warning::Current appVersion '$old' is not semver: bumping patch."
+                fi
+                [[ "${APP_VERSION%%+*}" != *-* ]] || prerelease=true
+              fi
+              ;;
+          esac
+
+          bumped() {
+            case "$level" in
+              major) echo "$((major + 1)).0.0" ;;
+              minor) echo "$major.$((minor + 1)).0" ;;
+              patch) echo "$major.$minor.$((patch + 1))" ;;
+            esac
+          }
+
+          id=$PRERELEASE_IDENTIFIER
+          if [ "$prerelease" = "false" ]; then
+            # Leaving a prerelease cycle releases the version it prepared.
+            if [ -n "$pre" ]; then next="$major.$minor.$patch"; else next=$(bumped); fi
+          elif [ -z "$pre" ]; then
+            next="$(bumped)-$id"
+          elif [ "$pre" != "$id" ] && [[ ! "$pre" =~ ^"$id"\.[0-9]+$ ]]; then
+            next="$major.$minor.$patch-$id"
+          elif [ "$level" = "major" ] && { [ "$minor" != 0 ] || [ "$patch" != 0 ]; }; then
+            # The cycle turned out bigger than planned: raise its target.
+            next="$((major + 1)).0.0-$pre"
+          elif [ "$level" = "minor" ] && [ "$patch" != 0 ]; then
+            next="$major.$((minor + 1)).0-$pre"
+          else
+            n=0
+            [ "$pre" = "$id" ] || n=${pre##*.}
+            next="$major.$minor.$patch-$id.$((n + 1))"
+          fi
+
+          [ -z "$APP_VERSION" ] || V="$APP_VERSION" yq -i '.appVersion = strenv(V)' "$file"
+          V="$next" yq -i '.version = strenv(V)' "$file"
+
+          echo "Chart $current -> $next"
+          {
+            echo "previous-chart-version=$current"
+            echo "chart-version=$next"
+            echo "chart-name=$(yq '.name' "$file")"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Regenerate chart docs
+        if: ${{ inputs.UPDATE_DOCS }}
+        env:
+          CHART_PATH: ${{ inputs.CHART_PATH }}
+          HELM_DOCS_VERSION: ${{ inputs.HELM_DOCS_VERSION }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --volume "$PWD:/helm-docs" \
+            -u "$(id -u)" \
+            "docker.io/jnorwood/helm-docs:$HELM_DOCS_VERSION" \
+            --chart-search-root "$CHART_PATH"
+
+      - name: Commit and push
+        id: push
+        env:
+          CHART_PATH: ${{ inputs.CHART_PATH }}
+          CHART_NAME: ${{ steps.bump.outputs.chart-name }}
+          CHART_VERSION: ${{ steps.bump.outputs.chart-version }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add -- "$CHART_PATH"
+          # `chore`: release-please must not cut a release for this commit.
+          git commit -m "chore(chart): release $CHART_NAME $CHART_VERSION"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+          echo "commit-sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"

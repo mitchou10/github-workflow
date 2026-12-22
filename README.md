@@ -17,6 +17,7 @@ Reusable GitHub Actions workflows, independent from any organisation's shared ca
 | [lint-helm-render.yml](.github/workflows/lint-helm-render.yml) | `helm template` + kubeconform: the rendered manifests are valid |
 | [release-helm.yml](.github/workflows/release-helm.yml) | Package a chart and push it to an OCI registry |
 | [attest-helm.yml](.github/workflows/attest-helm.yml) | Sign a chart (cosign, keyless) and attach its build provenance |
+| [bump-helm-chart.yml](.github/workflows/bump-helm-chart.yml) | Bumps a Helm chart `version` / `appVersion` after a release |
 | [build-docker.yml](.github/workflows/build-docker.yml) | buildx: build and push an image to ghcr.io or another registry |
 | [path-filter.yml](.github/workflows/path-filter.yml) | Which folders changed, to skip the jobs that do not apply |
 | [status-gate.yml](.github/workflows/status-gate.yml) | One required check that aggregates the other jobs |

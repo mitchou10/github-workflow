@@ -1,0 +1,53 @@
+# Copy to .github/workflows/release.yml in your project: release, chart bump,
+# chart publication, then dev sync.
+name: Release
+
+on:
+  push:
+    branches: [main, dev]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: Mitchou10/github-workflow/.github/workflows/release-please.yml@v0
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    with:
+      ENABLE_PRERELEASE: true
+
+  # Put your image build between release and bump-chart (and add it to
+  # `needs`), so that the chart never points at an image that does not exist.
+  bump-chart:
+    needs: release
+    if: needs.release.outputs.release-created == 'true'
+    uses: Mitchou10/github-workflow/.github/workflows/bump-helm-chart.yml@v0
+    permissions:
+      contents: write
+    with:
+      CHART_PATH: helm
+      APP_VERSION: ${{ needs.release.outputs.version }}
+
+  release-chart:
+    needs: [release, bump-chart]
+    if: needs.release.outputs.release-created == 'true'
+    uses: Mitchou10/github-workflow/.github/workflows/release-helm.yml@v0
+    permissions:
+      contents: read
+      packages: write
+    with:
+      CHART_PATH: helm
+      CHECKOUT_REF: ${{ needs.bump-chart.outputs.commit-sha }}
+      # HELM_REPOS: "bitnami=https://charts.bitnami.com/bitnami"
+
+  # Last, after every job that commits to main.
+  sync-prerelease-branch:
+    needs: [release, bump-chart]
+    if: github.ref_name == 'main' && needs.release.outputs.release-created == 'true'
+    uses: Mitchou10/github-workflow/.github/workflows/sync-prerelease-branch.yml@v0
+    permissions:
+      contents: write
